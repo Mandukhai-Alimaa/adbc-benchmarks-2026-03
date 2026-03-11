@@ -1,0 +1,35 @@
+# Copyright 2025 Columnar Technologies Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+services:
+  duckdb-runner:
+    build:
+      context: ../..
+      dockerfile: benchmarks/duckdb_benchmarks/Dockerfile
+      args:
+        DUCKDB_ODBC_DRIVER_VERSION: ${DUCKDB_ODBC_DRIVER_VERSION}
+    volumes:
+      - ../../tpch-data:/adbc-benchmarks/tpch-data
+      - ../../helpers:/adbc-benchmarks/helpers
+      - ./runners:/adbc-benchmarks/benchmarks/duckdb_benchmarks/runners
+      - ./db-setup:/adbc-benchmarks/benchmarks/duckdb_benchmarks/db-setup
+    environment:
+      # Benchmark configuration
+      BENCHMARK_SCALE_FACTOR: ${BENCHMARK_SCALE_FACTOR:-1}
+      BENCHMARK_ITERATIONS: ${BENCHMARK_ITERATIONS:-1}
+      BENCHMARK_RUN_TYPE: ${BENCHMARK_RUN_TYPE:-local}
+      BENCHMARK_MODE: ${BENCHMARK_MODE:-all}
+      BENCHMARK_GIT_SHA: ${BENCHMARK_GIT_SHA}
+    working_dir: /adbc-benchmarks/benchmarks/duckdb_benchmarks
+    command: tail -f /dev/null
