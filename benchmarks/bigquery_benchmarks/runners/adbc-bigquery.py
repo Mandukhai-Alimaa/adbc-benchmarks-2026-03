@@ -24,38 +24,22 @@ import adbc_driver_manager.dbapi as dbapi
 
 sys.path.append(str(Path(__file__).parent / "../../../helpers"))
 import adbc_helpers as helpers
+import bigquery_helpers
 import common_helpers
 
 
 def main():
+    runtime_metadata = {"git_sha": common_helpers.get_git_sha()}
     iterations = int(os.getenv("BENCHMARK_ITERATIONS", "1"))
     benchmark_mode = os.getenv("BENCHMARK_MODE", "all").lower()
 
-    project_id = os.getenv("BIGQUERY_PROJECT_ID")
-    dataset_id = os.getenv("BIGQUERY_DATASET_ID")
-
-    if not project_id or not dataset_id:
-        raise RuntimeError(
-            "BIGQUERY_PROJECT_ID and BIGQUERY_DATASET_ID environment variables must be set"
-        )
-
-    scale_factor = os.getenv("BENCHMARK_SCALE_FACTOR")
-    if not scale_factor:
-        raise RuntimeError("BENCHMARK_SCALE_FACTOR environment variable must be set")
-
-    file_path = (
-        Path(__file__).parent.parent.parent.parent
-        / "tpch-data"
-        / "arrow"
-        / f"sf{scale_factor}"
-        / "lineitem.arrows"
-    )
-    if not file_path.exists():
-        raise FileNotFoundError(f"Arrow file not found: {file_path}")
-    table_name = file_path.stem
+    target = bigquery_helpers.benchmark_input()
+    project_id, dataset_id = target.project, target.dataset
+    file_path, table_name = target.file_path, target.table
+    runtime_metadata.update(target.metadata)
 
     # Authentication: Uses Application Default Credentials (ADC)
-    # - Use gcloud auth application-default login (mount ~/.config/gcloud into container)
+    # - Mount the host's ~/.config/gcloud into the container.
     with dbapi.connect(
         driver="bigquery",
         db_kwargs={
@@ -77,17 +61,14 @@ def main():
                 "dataset_name": f"tpch_sf{os.getenv('BENCHMARK_SCALE_FACTOR', 'unknown')}",
                 "dataset_format": "arrow",
                 "run_type": os.getenv("BENCHMARK_RUN_TYPE", "local"),
-                "run_metadata": {"git_sha": common_helpers.get_git_sha()},
+                "run_metadata": runtime_metadata,
                 "db_config": None,
             },
             "measurements": [],
         }
 
-        dataset_size = None
-        if benchmark_mode == "query":
-            _, ingest_rows = helpers.ingest_arrow_file(conn, file_path, table_name)
-            dataset_size = ingest_rows
-        elif benchmark_mode in ("all", "ingest"):
+        dataset_size = target.rows
+        if benchmark_mode in ("all", "ingest"):
             for iteration in range(iterations):
                 ingest_time, ingest_rows = helpers.ingest_arrow_file(
                     conn, file_path, table_name
@@ -113,6 +94,7 @@ def main():
                 query_time, row_count = helpers.query_all_rows(
                     conn, table_name, quote_char="`"
                 )
+                target.validate_rows(row_count)
                 query_timestamp = datetime.now(timezone.utc)
 
                 results_json["measurements"].append(

@@ -31,12 +31,10 @@ def pytest_addoption(parser):
 @pytest.fixture(scope="session", autouse=True)
 def benchmark_env(request):
     """Export benchmark configuration as environment variables."""
-    os.environ.setdefault("BENCHMARK_SCALE_FACTOR", request.config.getoption("--scale"))
-    os.environ.setdefault(
-        "BENCHMARK_ITERATIONS", request.config.getoption("--iterations")
-    )
-    os.environ.setdefault("BENCHMARK_RUN_TYPE", request.config.getoption("--run-type"))
-    os.environ.setdefault("BENCHMARK_MODE", request.config.getoption("--mode"))
+    os.environ["BENCHMARK_SCALE_FACTOR"] = request.config.getoption("--scale")
+    os.environ["BENCHMARK_ITERATIONS"] = request.config.getoption("--iterations")
+    os.environ["BENCHMARK_RUN_TYPE"] = request.config.getoption("--run-type")
+    os.environ["BENCHMARK_MODE"] = request.config.getoption("--mode")
 
     # Capture git SHA on host and pass to runners
     try:
@@ -75,7 +73,14 @@ def register_runner(benchmark_env):
 
 @pytest.fixture(scope="session", autouse=True)
 def generate_data(benchmark_env, request):
-    """Generate TPC-H test data (once per session)."""
+    """Generate Arrow input for ingestion; query fixtures prepare their own tables."""
+    if request.config.getoption("--mode").lower() == "query":
+        return
+    if not any(
+        item.get_closest_marker("bigquery") or item.get_closest_marker("duckdb")
+        for item in request.session.items
+    ):
+        return
     scale = request.config.getoption("--scale")
     subprocess.run(
         ["uv", "run", "tpch-data/generate_data.py", "--scale", scale],

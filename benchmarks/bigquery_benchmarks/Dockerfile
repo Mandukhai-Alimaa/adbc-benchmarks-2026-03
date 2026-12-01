@@ -81,6 +81,9 @@ RUN uv tool install dbc
 RUN dbc install postgresql
 RUN dbc install bigquery
 
+# Only needed when query mode must prepare a missing lineitem table.
+RUN uv pip install --system tpchgen-cli==4.0.0
+
 RUN wget -O /tmp/bigquery-odbc.tgz https://storage.googleapis.com/simba-bq-release/odbc/SimbaODBCDriverforGoogleBigQuery_${BIGQUERY_ODBC_DRIVER_VERSION}-Linux.tar.gz && \
     mkdir -p /opt/bigquery-odbc /tmp/bigquery-odbc && \
     tar --strip-components 1 -C /tmp/bigquery-odbc -xvf /tmp/bigquery-odbc.tgz && \

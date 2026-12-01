@@ -21,13 +21,7 @@ import pytest
 BENCHMARK_DIR = Path(__file__).parent
 
 
-@pytest.fixture(scope="module")
-def bigquery_services():
-    subprocess.run(
-        ["docker", "compose", "up", "-d", "--build", "--wait"],
-        cwd=BENCHMARK_DIR,
-        check=True,
-    )
+def run_table_sql(filename):
     project_id = os.environ["BIGQUERY_PROJECT_ID"]
     dataset_id = os.environ["BIGQUERY_DATASET_ID"]
     subprocess.run(
@@ -41,27 +35,43 @@ def bigquery_services():
             "-c",
             f'bq query --use_legacy_sql=false --dataset_id="{project_id}:{dataset_id}"'
             f" --project_id={project_id}"
-            " < benchmarks/bigquery_benchmarks/db-setup/create_table.sql",
+            f" < benchmarks/bigquery_benchmarks/db-setup/{filename}",
         ],
         cwd=BENCHMARK_DIR,
         check=True,
     )
-    yield
+
+
+@pytest.fixture(scope="module")
+def bigquery_services():
+    subprocess.run(
+        ["docker", "compose", "up", "-d", "--build", "--wait"],
+        cwd=BENCHMARK_DIR,
+        check=True,
+    )
+    query_only = os.environ["BENCHMARK_MODE"].lower() == "query"
     try:
-        subprocess.run(
-            [
-                "docker",
-                "compose",
-                "exec",
-                "-T",
-                "bigquery-runner",
-                "bash",
-                "-c",
-                f'bq query --use_legacy_sql=false --dataset_id="{project_id}:{dataset_id}"'
-                " < benchmarks/bigquery_benchmarks/db-setup/cleanup.sql",
-            ],
-            cwd=BENCHMARK_DIR,
-            check=True,
-        )
+        if query_only:
+            subprocess.run(
+                [
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "bigquery-runner",
+                    "uv",
+                    "run",
+                    "/adbc-benchmarks/helpers/bigquery_helpers.py",
+                ],
+                cwd=BENCHMARK_DIR,
+                check=True,
+            )
+        else:
+            run_table_sql("create_table.sql")
+        yield
     finally:
-        subprocess.run(["docker", "compose", "down"], cwd=BENCHMARK_DIR)
+        try:
+            if not query_only:
+                run_table_sql("cleanup.sql")
+        finally:
+            subprocess.run(["docker", "compose", "down"], cwd=BENCHMARK_DIR, check=True)

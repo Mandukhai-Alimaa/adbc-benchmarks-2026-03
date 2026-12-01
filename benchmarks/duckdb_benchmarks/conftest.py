@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -27,5 +28,24 @@ def duckdb_services():
         cwd=BENCHMARK_DIR,
         check=True,
     )
-    yield
-    subprocess.run(["docker", "compose", "down"], cwd=BENCHMARK_DIR)
+    try:
+        if os.environ["BENCHMARK_MODE"].lower() == "query":
+            subprocess.run(
+                [
+                    "docker",
+                    "compose",
+                    "exec",
+                    "-T",
+                    "duckdb-runner",
+                    "uv",
+                    "run",
+                    "--directory",
+                    "/adbc-benchmarks",
+                    "/adbc-benchmarks/helpers/duckdb_helpers.py",
+                ],
+                cwd=BENCHMARK_DIR,
+                check=True,
+            )
+        yield
+    finally:
+        subprocess.run(["docker", "compose", "down"], cwd=BENCHMARK_DIR, check=True)

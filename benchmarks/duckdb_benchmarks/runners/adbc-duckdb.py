@@ -25,6 +25,7 @@ import adbc_driver_manager.dbapi as dbapi
 sys.path.append(str(Path(__file__).parent / "../../../helpers"))
 import adbc_helpers as helpers
 import common_helpers
+import duckdb_helpers
 
 
 def ingest_and_count(conn, file_path, table_name):
@@ -45,31 +46,19 @@ def ingest_and_count(conn, file_path, table_name):
 
 
 def main():
+    runtime_metadata = {"git_sha": common_helpers.get_git_sha()}
     iterations = int(os.getenv("BENCHMARK_ITERATIONS", "1"))
     benchmark_mode = os.getenv("BENCHMARK_MODE", "all").lower()
 
-    dataset_format = os.getenv("DATASET_FORMAT", "arrow").lower()
-
-    scale_factor = os.getenv("BENCHMARK_SCALE_FACTOR")
-    if not scale_factor:
-        raise RuntimeError("BENCHMARK_SCALE_FACTOR environment variable must be set")
-
-    data_dir = Path(__file__).parent.parent.parent.parent / "tpch-data"
-    if dataset_format == "arrow":
-        file_path = data_dir / "arrow" / f"sf{scale_factor}" / "lineitem.arrows"
-    else:
-        raise ValueError(f"Unsupported dataset format: {dataset_format}")
-
-    if not file_path.exists():
-        raise FileNotFoundError(f"Data file not found: {file_path}")
-
-    table_name = file_path.stem
+    scale_factor = os.environ["BENCHMARK_SCALE_FACTOR"]
+    target = duckdb_helpers.benchmark_input()
+    dataset_format = target.dataset_format
+    file_path, table_name = target.file_path, target.table
+    runtime_metadata.update(target.metadata)
 
     with dbapi.connect(
         driver="duckdb",
-        db_kwargs={
-            "path": ":memory:",
-        },
+        db_kwargs=target.adbc_options,
         autocommit=True,
     ) as conn:
         driver_info = helpers.get_driver_info(conn)
@@ -86,20 +75,19 @@ def main():
                 "dataset_name": f"tpch_sf{scale_factor}",
                 "dataset_format": dataset_format,
                 "run_type": os.getenv("BENCHMARK_RUN_TYPE", "local"),
-                "run_metadata": {"git_sha": common_helpers.get_git_sha()},
+                "run_metadata": runtime_metadata,
                 "db_config": None,
             },
             "measurements": [],
         }
 
         # Create table
-        with open("../db-setup/create-lineitem.sql") as f:
-            conn.cursor().execute(f.read())
+        if not target.preloaded:
+            with open("../db-setup/create-lineitem.sql") as f:
+                conn.cursor().execute(f.read())
 
-        dataset_size = None
-        if benchmark_mode == "query":
-            _, dataset_size = ingest_and_count(conn, file_path, table_name)
-        elif benchmark_mode in ("all", "ingest"):
+        dataset_size = target.rows
+        if benchmark_mode in ("all", "ingest"):
             for _ in range(iterations):
                 ingest_time, ingest_rows = ingest_and_count(conn, file_path, table_name)
                 ingest_timestamp = datetime.now(timezone.utc)
@@ -121,6 +109,7 @@ def main():
         if benchmark_mode in ("all", "query"):
             for _ in range(iterations):
                 query_time, row_count = helpers.query_all_rows(conn, table_name)
+                target.validate_rows(row_count)
                 query_timestamp = datetime.now(timezone.utc)
 
                 results_json["measurements"].append(

@@ -75,6 +75,9 @@ pytest --scale 0.01 --mode query
 pytest --scale 0.01 --mode ingest
 ```
 
+In query mode, setup runs before any measured query. No ingestion measurements
+are recorded, and no host-side TPC-H input is generated.
+
 ---
 
 ## Database-Specific Configuration
@@ -86,6 +89,15 @@ pytest --scale 0.01 --mode ingest
 export BIGQUERY_PROJECT_ID=your-project-id
 export BIGQUERY_DATASET_ID=your-dataset-id
 ```
+
+For an existing table named `lineitem_sf1`, select it for query mode:
+
+```bash
+export BIGQUERY_TABLE_NAME="lineitem_sf1"
+```
+
+`BIGQUERY_TABLE_NAME` is an unqualified table name and defaults to `lineitem`.
+Docker Compose passes this setting to the benchmark container.
 
 **Authentication:**
 Before running BigQuery benchmarks, authenticate with Google Cloud:
@@ -99,6 +111,20 @@ gcloud auth application-default login
 pytest -m bigquery --scale 1 --mode query
 ```
 
+Query mode first checks
+`BIGQUERY_PROJECT_ID.BIGQUERY_DATASET_ID.BIGQUERY_TABLE_NAME`.
+If it exists, all connectors query it without generating or loading data. If it
+is missing, the container generates TPC-H data at `--scale` and loads that table
+once with ADBC before the runners start. The table is retained after the run,
+including when the benchmark prepared it. Permission and connection errors
+stop setup rather than trigger a replacement.
+
+Set `--scale` to match the existing table; an existing table is reused regardless
+of its size. Results include the actual row count, schema, and whether it was
+reused. Query mode requires read, query-job, and Storage Read API permissions;
+preparing a missing table also requires write permissions. Ingest/all modes
+still recreate and delete `lineitem`, so use a dedicated dataset for those modes.
+
 Note: arrow-odbc, turbodbc, and pyodbc require `--mode query` as ingest operations hang. If run without `--mode query`, these benchmarks will fail.
 ---
 
@@ -108,6 +134,18 @@ Note: arrow-odbc, turbodbc, and pyodbc require `--mode query` as ingest operatio
 ```bash
 pytest -m duckdb --scale 1
 ```
+
+For query-only measurements with a TPC-H SF10 database:
+
+```bash
+pytest -m duckdb --scale 10 --iterations 7 --mode query
+```
+
+The container runs `INSTALL tpch; LOAD tpch; CALL dbgen(sf=10);` once before any
+runner is timed. All connectors open the same prepared database read-only and
+measure `SELECT * FROM lineitem`, fetching every row. Query mode bypasses Arrow
+input generation and ingestion. Results include the table's actual schema and
+row count. Ingest/all modes retain the existing Arrow ingestion workflow.
 
 Note: arrow-odbc and turbodbc benchmarks are skipped due to DuckDB ODBC driver crashing. Can be enabled by removing the `@pytest.mark.skip` decorator from the respective test functions in test_duckdb.py.
 

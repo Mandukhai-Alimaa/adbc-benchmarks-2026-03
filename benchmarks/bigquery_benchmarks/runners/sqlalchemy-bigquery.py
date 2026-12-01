@@ -29,6 +29,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 
 sys.path.append(str(Path(__file__).parent / "../../../helpers"))
+import bigquery_helpers
 import common_helpers
 
 
@@ -121,31 +122,14 @@ def query_all_rows(engine: Engine, table_name: str):
 
 
 def main():
+    runtime_metadata = {"git_sha": common_helpers.get_git_sha()}
     iterations = int(os.getenv("BENCHMARK_ITERATIONS", "1"))
     benchmark_mode = os.getenv("BENCHMARK_MODE", "all").lower()
 
-    project_id = os.getenv("BIGQUERY_PROJECT_ID")
-    dataset_id = os.getenv("BIGQUERY_DATASET_ID")
-
-    if not project_id or not dataset_id:
-        raise RuntimeError(
-            "BIGQUERY_PROJECT_ID and BIGQUERY_DATASET_ID environment variables must be set"
-        )
-
-    scale_factor = os.getenv("BENCHMARK_SCALE_FACTOR")
-    if not scale_factor:
-        raise RuntimeError("BENCHMARK_SCALE_FACTOR environment variable must be set")
-
-    file_path = (
-        Path(__file__).parent.parent.parent.parent
-        / "tpch-data"
-        / "arrow"
-        / f"sf{scale_factor}"
-        / "lineitem.arrows"
-    )
-    if not file_path.exists():
-        raise FileNotFoundError(f"Arrow file not found: {file_path}")
-    table_name = file_path.stem
+    target = bigquery_helpers.benchmark_input()
+    project_id, dataset_id = target.project, target.dataset
+    file_path, table_name = target.file_path, target.table
+    runtime_metadata.update(target.metadata)
 
     results_json = {
         "benchmark_run": {
@@ -154,7 +138,7 @@ def main():
             "driver_version": sqlalchemy.__version__,
             "driver_manager_name": None,
             "driver_manager_version": None,
-            "run_metadata": {"git_sha": common_helpers.get_git_sha()},
+            "run_metadata": runtime_metadata,
             "db_name": "bigquery",
             "db_engine_version": "unknown",
             "dataset_name": f"tpch_sf{os.getenv('BENCHMARK_SCALE_FACTOR', 'unknown')}",
@@ -167,11 +151,8 @@ def main():
 
     engine = create_connection(project_id, dataset_id)
 
-    dataset_size = None
-    if benchmark_mode == "query":
-        _, ingest_rows = ingest_arrow_file(engine, file_path, table_name)
-        dataset_size = ingest_rows
-    elif benchmark_mode in ("all", "ingest"):
+    dataset_size = target.rows
+    if benchmark_mode in ("all", "ingest"):
         for iteration in range(iterations):
             ingest_time, ingest_rows = ingest_arrow_file(engine, file_path, table_name)
             ingest_timestamp = datetime.now(timezone.utc)
@@ -193,6 +174,7 @@ def main():
     if benchmark_mode in ("all", "query"):
         for _ in range(iterations):
             query_time, row_count = query_all_rows(engine, table_name)
+            target.validate_rows(row_count)
             query_timestamp = datetime.now(timezone.utc)
 
             results_json["measurements"].append(

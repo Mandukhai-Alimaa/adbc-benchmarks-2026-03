@@ -12,12 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# NOTE: This runner uses ADBC for data ingestion in query mode.
-# Native ODBC ingestion hangs indefinitely in cursor.executemany() call.
-#
-# Query mode: Uses ADBC for one-time data load, then pyodbc for query benchmarks
-# Ingest/all modes: Uses native pyodbc (currently broken, kept for future fixes)
-
+# Query mode reads the shared lineitem table prepared by the harness.
+# Native ODBC ingestion remains unsupported.
 
 import json
 import os
@@ -25,42 +21,24 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-# ADBC imports for ingestion in query mode
-import adbc_driver_manager.dbapi as adbc_dbapi
 import pyodbc
 
 sys.path.append(str(Path(__file__).parent / "../../../helpers"))
-import adbc_helpers
+import bigquery_helpers
 import common_helpers
 import pyodbc_helpers as helpers
 
 
 def main():
+    runtime_metadata = {"git_sha": common_helpers.get_git_sha()}
     iterations = int(os.getenv("BENCHMARK_ITERATIONS", "1"))
     benchmark_mode = os.getenv("BENCHMARK_MODE", "all").lower()
 
-    project_id = os.getenv("BIGQUERY_PROJECT_ID")
-    dataset_id = os.getenv("BIGQUERY_DATASET_ID")
-
-    if not project_id or not dataset_id:
-        raise RuntimeError(
-            "BIGQUERY_PROJECT_ID and BIGQUERY_DATASET_ID environment variables must be set"
-        )
-
+    target = bigquery_helpers.benchmark_input()
+    project_id, dataset_id = target.project, target.dataset
+    table_name = target.table
     scale_factor = os.getenv("BENCHMARK_SCALE_FACTOR")
-    if not scale_factor:
-        raise RuntimeError("BENCHMARK_SCALE_FACTOR environment variable must be set")
-
-    file_path = (
-        Path(__file__).parent.parent.parent.parent
-        / "tpch-data"
-        / "arrow"
-        / f"sf{scale_factor}"
-        / "lineitem.arrows"
-    )
-    if not file_path.exists():
-        raise FileNotFoundError(f"Arrow file not found: {file_path}")
-    table_name = file_path.stem
+    runtime_metadata.update(target.metadata)
 
     results_json = {
         "benchmark_run": {
@@ -74,7 +52,7 @@ def main():
             "dataset_name": f"tpch_sf{scale_factor}",
             "dataset_format": "arrow",
             "run_type": os.getenv("BENCHMARK_RUN_TYPE", "local"),
-            "run_metadata": {"git_sha": common_helpers.get_git_sha()},
+            "run_metadata": runtime_metadata,
             "db_config": None,
         },
         "measurements": [],
@@ -94,52 +72,19 @@ def main():
             except Exception:
                 pass
 
-            full_table_name = table_name
+            full_table_name = f"`{table_name}`" if target.preloaded else table_name
 
-            dataset_size = None
-            if benchmark_mode == "query":
-                # Use ADBC for ingestion in query mode (native ODBC ingestion hangs)
-                with adbc_dbapi.connect(
-                    driver="bigquery",
-                    db_kwargs={
-                        "adbc.bigquery.sql.project_id": project_id,
-                        "adbc.bigquery.sql.dataset_id": dataset_id,
-                    },
-                    autocommit=True,
-                ) as adbc_conn:
-                    _, ingest_rows = adbc_helpers.ingest_arrow_file(
-                        adbc_conn, file_path, table_name, mode="replace"
-                    )
-                    dataset_size = ingest_rows
-            elif benchmark_mode in ("all", "ingest"):
+            dataset_size = target.rows
+            if benchmark_mode in ("all", "ingest"):
                 raise NotImplementedError(
                     "Ingest benchmark is not supported for bigquery ODBC with pyodbc: hangs indefinitely in cursor.executemany() during ingest; use query mode only"
                 )
-                # for _ in range(iterations):
-                #     ingest_time, ingest_rows = helpers.ingest_arrow_file(
-                #         cursor, file_path, full_table_name
-                #     )
-                #     ingest_timestamp = datetime.now(timezone.utc)
-
-                #     if dataset_size is None:
-                #         dataset_size = ingest_rows
-
-                #     results_json["measurements"].append(
-                #         {
-                #             "measurement_name": "ingest",
-                #             "timestamp": ingest_timestamp.isoformat(),
-                #             "values": [
-                #                 {"value": ingest_time, "unit": "seconds"},
-                #                 {"value": ingest_rows, "unit": "rows"},
-                #             ],
-                #         }
-                #     )
-
             if benchmark_mode in ("all", "query"):
                 for _ in range(iterations):
                     query_time, row_count = helpers.query_all_rows(
                         cursor, full_table_name
                     )
+                    target.validate_rows(row_count)
                     query_timestamp = datetime.now(timezone.utc)
 
                     results_json["measurements"].append(

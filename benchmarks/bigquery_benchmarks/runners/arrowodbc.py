@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# NOTE: This runner uses ADBC for data ingestion in query mode.
-# Native ODBC ingestion hangs indefinitely in conn.insert_into_table() call.
-#
-# Query mode: Uses ADBC for one-time data load, then arrow-odbc for query benchmarks
-# Ingest/all modes: Uses native arrow-odbc (currently broken, kept for future fixes)
+# Query mode reads the shared lineitem table prepared by the harness.
+# Native ODBC ingestion remains unsupported.
 
 import json
 import os
@@ -25,45 +22,26 @@ from datetime import datetime, timezone
 from importlib.metadata import version as get_version
 from pathlib import Path
 
-# ADBC imports for ingestion in query mode
-import adbc_driver_manager.dbapi as adbc_dbapi
 import arrow_odbc
 
 sys.path.append(str(Path(__file__).parent / "../../../helpers"))
-import adbc_helpers
 import arrowodbc_helpers as helpers
+import bigquery_helpers
 import common_helpers
 
 
 def main():
+    runtime_metadata = {"git_sha": common_helpers.get_git_sha()}
     iterations = int(os.getenv("BENCHMARK_ITERATIONS", "1"))
     benchmark_mode = os.getenv("BENCHMARK_MODE", "all").lower()
 
-    project_id = os.getenv("BIGQUERY_PROJECT_ID")
-    dataset_id = os.getenv("BIGQUERY_DATASET_ID")
-
-    if not project_id or not dataset_id:
-        raise RuntimeError(
-            "BIGQUERY_PROJECT_ID and BIGQUERY_DATASET_ID environment variables must be set"
-        )
-
-    scale_factor = os.getenv("BENCHMARK_SCALE_FACTOR")
-    if not scale_factor:
-        raise RuntimeError("BENCHMARK_SCALE_FACTOR environment variable must be set")
-
-    file_path = (
-        Path(__file__).parent.parent.parent.parent
-        / "tpch-data"
-        / "arrow"
-        / f"sf{scale_factor}"
-        / "lineitem.arrows"
-    )
-    if not file_path.exists():
-        raise FileNotFoundError(f"Arrow file not found: {file_path}")
-    table_name = file_path.stem
+    target = bigquery_helpers.benchmark_input()
+    project_id, dataset_id = target.project, target.dataset
+    table_name = target.table
+    runtime_metadata.update(target.metadata)
 
     # Authentication: Uses Application Default Credentials (ADC)
-    # - Use gcloud auth application-default login (mount ~/.config/gcloud into container)
+    # - Mount the host's ~/.config/gcloud into the container.
     conn = arrow_odbc.connect(
         connection_string=f"DSN={{Google BigQuery 64-bit}};Catalog={{{project_id}}};DefaultDataset={dataset_id};LargeResultsDataSetID={dataset_id};AutoCommit=1"
     )
@@ -85,57 +63,23 @@ def main():
             "dataset_name": f"tpch_sf{os.getenv('BENCHMARK_SCALE_FACTOR', 'unknown')}",
             "dataset_format": "arrow",
             "run_type": os.getenv("BENCHMARK_RUN_TYPE", "local"),
-            "run_metadata": {"git_sha": common_helpers.get_git_sha()},
+            "run_metadata": runtime_metadata,
             "db_config": None,
         },
         "measurements": [],
     }
 
-    dataset_size = None
-    if benchmark_mode == "query":
-        # Use ADBC for ingestion in query mode (native ODBC ingestion hangs)
-        with adbc_dbapi.connect(
-            driver="bigquery",
-            db_kwargs={
-                "adbc.bigquery.sql.project_id": project_id,
-                "adbc.bigquery.sql.dataset_id": dataset_id,
-            },
-            autocommit=True,
-        ) as adbc_conn:
-            _, ingest_rows = adbc_helpers.ingest_arrow_file(
-                adbc_conn, file_path, table_name, mode="replace"
-            )
-            dataset_size = ingest_rows
-    elif benchmark_mode in ("all", "ingest"):
+    dataset_size = target.rows
+    if benchmark_mode in ("all", "ingest"):
         raise NotImplementedError(
             "Ingest benchmark is not supported for bigquery ODBC with arrow-odbc: ingest hangs indefinitely on insert_into_table()"
         )
-        # ingest hangs indefinitely in conn.insert_into_table() call.
-        # for iteration in range(iterations):
-        #     ingest_time, ingest_rows = helpers.ingest_arrow_file(
-        #         conn, file_path, f"{dataset_id}.{table_name}"
-        #     )
-        #     ingest_timestamp = datetime.now(timezone.utc)
-
-        #     if dataset_size is None:
-        #         dataset_size = ingest_rows
-
-        #     results_json["measurements"].append(
-        #         {
-        #             "measurement_name": "ingest",
-        #             "timestamp": ingest_timestamp.isoformat(),
-        #             "values": [
-        #                 {"value": ingest_time, "unit": "seconds"},
-        #                 {"value": ingest_rows, "unit": "rows"},
-        #             ],
-        #         }
-        #     )
-
     if benchmark_mode in ("all", "query"):
         for _ in range(iterations):
             query_time, row_count = helpers.query_all_rows(
                 conn, table_name, quote_char="`"
             )
+            target.validate_rows(row_count)
             query_timestamp = datetime.now(timezone.utc)
 
             results_json["measurements"].append(

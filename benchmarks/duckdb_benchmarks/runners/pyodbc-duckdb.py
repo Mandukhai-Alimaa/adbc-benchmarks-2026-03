@@ -23,33 +23,26 @@ import pyodbc
 
 sys.path.append(str(Path(__file__).parent / "../../../helpers"))
 import common_helpers
+import duckdb_helpers
 import pyodbc_helpers as helpers
 
 
 def main():
+    runtime_metadata = {"git_sha": common_helpers.get_git_sha()}
     iterations = int(os.getenv("BENCHMARK_ITERATIONS", "1"))
     benchmark_mode = os.getenv("BENCHMARK_MODE", "all").lower()
 
-    dataset_format = os.getenv("DATASET_FORMAT", "arrow").lower()
-
-    scale_factor = os.getenv("BENCHMARK_SCALE_FACTOR")
-    if not scale_factor:
-        raise RuntimeError("BENCHMARK_SCALE_FACTOR environment variable must be set")
-
-    data_dir = Path(__file__).parent.parent.parent.parent / "tpch-data"
-    if dataset_format == "arrow":
-        file_path = data_dir / "arrow" / f"sf{scale_factor}" / "lineitem.arrows"
-        ingest_func = helpers.ingest_arrow_file
-    elif dataset_format == "tbl":
-        file_path = data_dir / "tbl" / f"sf{scale_factor}" / "lineitem.tbl"
-        ingest_func = helpers.ingest_tbl_file
-    else:
-        raise ValueError(f"Unsupported dataset format: {dataset_format}")
-
-    if not file_path.exists():
-        raise FileNotFoundError(f"Data file not found: {file_path}")
-
-    table_name = file_path.stem
+    scale_factor = os.environ["BENCHMARK_SCALE_FACTOR"]
+    target = duckdb_helpers.benchmark_input(("arrow", "tbl"))
+    dataset_format = target.dataset_format
+    file_path, table_name = target.file_path, target.table
+    runtime_metadata.update(target.metadata)
+    if not target.preloaded:
+        ingest_func = (
+            helpers.ingest_arrow_file
+            if dataset_format == "arrow"
+            else helpers.ingest_tbl_file
+        )
 
     results_json = {
         "benchmark_run": {
@@ -60,10 +53,10 @@ def main():
             "driver_manager_version": pyodbc.version,
             "db_name": "duckdb",
             "db_engine_version": "unknown",
-            "dataset_name": f"tpch_sf{os.getenv('BENCHMARK_SCALE_FACTOR', 'unknown')}",
+            "dataset_name": f"tpch_sf{scale_factor}",
             "dataset_format": dataset_format,
             "run_type": os.getenv("BENCHMARK_RUN_TYPE", "local"),
-            "run_metadata": {"git_sha": common_helpers.get_git_sha()},
+            "run_metadata": runtime_metadata,
             "db_config": None,
         },
         "measurements": [],
@@ -71,21 +64,22 @@ def main():
 
     # Connect to DuckDB via ODBC
     with pyodbc.connect(
-        "Driver=/opt/duckdb-odbc/libduckdb_odbc.so;Database=:memory:", autocommit=True
+        duckdb_helpers.odbc_connection_string(
+            target.database, read_only=target.preloaded
+        ),
+        autocommit=True,
     ) as connection:
         with connection.cursor() as cursor:
             cursor.execute("SELECT version()")
             (version,) = cursor.fetchone()
             results_json["benchmark_run"]["db_engine_version"] = version
 
-            with open("../db-setup/create-lineitem.sql") as f:
-                cursor.execute(f.read())
+            if not target.preloaded:
+                with open("../db-setup/create-lineitem.sql") as f:
+                    cursor.execute(f.read())
 
-            dataset_size = None
-            if benchmark_mode == "query":
-                _, ingest_rows = ingest_func(cursor, file_path, table_name)
-                dataset_size = ingest_rows
-            elif benchmark_mode in ("all", "ingest"):
+            dataset_size = target.rows
+            if benchmark_mode in ("all", "ingest"):
                 for _ in range(iterations):
                     ingest_time, ingest_rows = ingest_func(
                         cursor, file_path, table_name
@@ -109,6 +103,7 @@ def main():
             if benchmark_mode in ("all", "query"):
                 for _ in range(iterations):
                     query_time, row_count = helpers.query_all_rows(cursor, table_name)
+                    target.validate_rows(row_count)
                     query_timestamp = datetime.now(timezone.utc)
 
                     results_json["measurements"].append(

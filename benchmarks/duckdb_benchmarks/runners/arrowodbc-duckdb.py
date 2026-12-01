@@ -31,30 +31,19 @@ import arrow_odbc
 sys.path.append(str(Path(__file__).parent / "../../../helpers"))
 import arrowodbc_helpers as helpers
 import common_helpers
+import duckdb_helpers
 
 
 def main():
+    runtime_metadata = {"git_sha": common_helpers.get_git_sha()}
     iterations = int(os.getenv("BENCHMARK_ITERATIONS", "1"))
     benchmark_mode = os.getenv("BENCHMARK_MODE", "all").lower()
 
-    dataset_format = os.getenv("DATASET_FORMAT", "arrow").lower()
-
-    scale_factor = os.getenv("BENCHMARK_SCALE_FACTOR")
-    if not scale_factor:
-        raise RuntimeError("BENCHMARK_SCALE_FACTOR environment variable must be set")
-
-    data_dir = Path(__file__).parent.parent.parent.parent / "tpch-data"
-    if dataset_format == "arrow":
-        file_path = data_dir / "arrow" / f"sf{scale_factor}" / "lineitem.arrows"
-    else:
-        raise ValueError(
-            f"arrow-odbc only supports arrow format, got: {dataset_format}"
-        )
-
-    if not file_path.exists():
-        raise FileNotFoundError(f"Data file not found: {file_path}")
-
-    table_name = file_path.stem
+    scale_factor = os.environ["BENCHMARK_SCALE_FACTOR"]
+    target = duckdb_helpers.benchmark_input()
+    dataset_format = target.dataset_format
+    file_path, table_name = target.file_path, target.table
+    runtime_metadata.update(target.metadata)
 
     try:
         driver_manager_version = get_version("arrow-odbc")
@@ -70,10 +59,10 @@ def main():
             "driver_manager_version": driver_manager_version,
             "db_name": "duckdb",
             "db_engine_version": "unknown",
-            "dataset_name": f"tpch_sf{os.getenv('BENCHMARK_SCALE_FACTOR', 'unknown')}",
+            "dataset_name": f"tpch_sf{scale_factor}",
             "dataset_format": dataset_format,
             "run_type": os.getenv("BENCHMARK_RUN_TYPE", "local"),
-            "run_metadata": {"git_sha": common_helpers.get_git_sha()},
+            "run_metadata": runtime_metadata,
             "db_config": None,
         },
         "measurements": [],
@@ -81,7 +70,9 @@ def main():
 
     # Connect to DuckDB via ODBC using direct driver path
     conn = arrow_odbc.connect(
-        connection_string="Driver=/opt/duckdb-odbc/libduckdb_odbc.so;Database=:memory:"
+        connection_string=duckdb_helpers.odbc_connection_string(
+            target.database, read_only=target.preloaded
+        )
     )
 
     # Get DuckDB version
@@ -96,20 +87,18 @@ def main():
         pass
 
     # Create table
-    with open("../db-setup/create-lineitem.sql") as f:
-        create_sql = f.read()
-        try:
-            reader = conn.read_arrow_batches(create_sql)
-            for _ in reader:
+    if not target.preloaded:
+        with open("../db-setup/create-lineitem.sql") as f:
+            create_sql = f.read()
+            try:
+                reader = conn.read_arrow_batches(create_sql)
+                for _ in reader:
+                    pass
+            except Exception:
                 pass
-        except Exception:
-            pass
 
-    dataset_size = None
-    if benchmark_mode == "query":
-        _, ingest_rows = helpers.ingest_arrow_file(conn, file_path, table_name)
-        dataset_size = ingest_rows
-    elif benchmark_mode in ("all", "ingest"):
+    dataset_size = target.rows
+    if benchmark_mode in ("all", "ingest"):
         for _ in range(iterations):
             ingest_time, ingest_rows = helpers.ingest_arrow_file(
                 conn, file_path, table_name
@@ -133,6 +122,7 @@ def main():
     if benchmark_mode in ("all", "query"):
         for _ in range(iterations):
             query_time, row_count = helpers.query_all_rows(conn, table_name)
+            target.validate_rows(row_count)
             query_timestamp = datetime.now(timezone.utc)
 
             results_json["measurements"].append(
